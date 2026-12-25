@@ -29,6 +29,7 @@ small{color:var(--mut)}
   <h1>Pembuat video lirik kode</h1>
   <label>1. Lagu (MP3, WAV, M4A)<input type="file" id="audio" accept="audio/*"></label>
   <label>Nama file di tab editor<input id="name" value="lagu_kita.js"></label>
+  <label>Tampilan video<select id="tilt"><option value="miring">Miring</option><option value="datar">Datar</option></select></label>
   <label>2. Lirik, satu baris per kalimat
     <textarea id="lyrics">aku menunggu kamu di ujung senja
 lampu kota mulai menyala
@@ -43,6 +44,7 @@ pulanglah kalau sudah lelah</textarea></label>
   </div>
   <div class="row">
     <button id="sync">3. Sinkronkan</button>
+    <button id="fix">Perbaiki dari baris kursor</button>
     <button id="play">Pratinjau</button>
     <button id="rec" class="pri">4. Rekam video</button>
     <button id="stop" disabled>Berhenti</button>
@@ -57,7 +59,7 @@ const $=id=>document.getElementById(id), cv=$('cv'), x=cv.getContext('2d');
 const player=new Audio();
 const FS=58, FONT=`600 ${FS}px "JetBrains Mono",Consolas,ui-monospace,monospace`;
 const C={kw:'#ff7ab8',fn:'#63d8ee',id:'#c9b6ff',str:'#9fe3a6',txt:'#f1f0ff',num:'#ffcf7a'};
-let lines=[], mode='idle', t0=0, hasAudio=false, actx, dest, recorder, chunks=[], tapIndex=0, camX=0, camY=0;
+let lines=[], mode='idle', t0=0, hasAudio=false, actx, dest, recorder, chunks=[], tapIndex=0, camY=0, zoom=1;
 
 function toCode(s,i){
   if(/[(){}=;]/.test(s)) return s;
@@ -127,10 +129,10 @@ function draw(){
     const n=Math.floor(p*l.code.length);
     x.font=FONT;
     const w=x.measureText(l.code.slice(0,n)).width;
-    camX+=(Math.max(w-740,0)-camX)*.12;
+    zoom+=(Math.min(1,780/Math.max(x.measureText(l.code).width,1))-zoom)*.15;
     camY+=(cur*135-camY)*.12;
     x.save();
-    x.translate(540,760); x.rotate(-.19); x.translate(-500,0);
+    x.translate(540,760); x.rotate($('tilt').value=='miring'?-.19:0); x.translate(-500,0);
     x.fillStyle='rgba(20,17,48,.82)'; x.fillRect(-400,-720,1900,1180);
     x.fillStyle='#242047'; x.fillRect(-400,-720,1900,90);
     x.fillStyle=C.txt; x.font='500 36px ui-monospace,monospace'; x.textBaseline='middle';
@@ -143,14 +145,15 @@ function draw(){
       if(d==0){
         x.fillStyle='rgba(140,120,255,.16)'; x.fillRect(-400,y-62,1900,124);
         const cut=40+w;
-        if(cut>0) x.drawImage(ln.sharp,0,0,cut,FS*2,20-camX,y-FS,cut,FS*2);
+        x.drawImage(ln.sharp,0,0,cut,FS*2,60-40*zoom,y-FS*zoom,cut*zoom,FS*2*zoom);
       } else {
         x.globalAlpha=Math.max(1-d*.18,.2);
-        x.drawImage(d==1?ln.sharp:d==2?ln.soft:ln.far,20-camX,y-FS);
+        const im=d==1?ln.sharp:d==2?ln.soft:ln.far;
+        x.drawImage(im,60-40*zoom,y-FS*zoom,im.width*zoom,im.height*zoom);
         x.globalAlpha=1;
       }
     });
-    if(!l.none) face(60+w-camX+48,cur*135-camY-8+Math.sin(performance.now()/160)*4);
+    if(!l.none) face(60+w*zoom+52,cur*135-camY-8+Math.sin(performance.now()/160)*4);
     x.restore();
   }
   if(mode=='play'||mode=='rec'){
@@ -168,18 +171,18 @@ function face(cx,cy){
 }
 const say=m=>$('status').textContent=m;
 function busy(on){
-  for(const id of ['audio','lyrics','sync','play','rec','auto','offset','lang','model']) $(id).disabled=on;
+  for(const id of ['audio','lyrics','fix','sync','play','rec','auto','offset','lang','model']) $(id).disabled=on;
   $('stop').disabled=!on;
 }
-async function start(m){
+async function start(m,from=0){
   build(); if(!lines.length) return say('Isi liriknya dulu.');
-  camX=camY=0; busy(true);
+  camY=0; zoom=1; busy(true);
   if(hasAudio){
     if(!actx){
       actx=new AudioContext(); dest=actx.createMediaStreamDestination();
       const src=actx.createMediaElementSource(player); src.connect(actx.destination); src.connect(dest);
     }
-    await actx.resume(); player.currentTime=0; await player.play();
+    await actx.resume(); player.currentTime=from; await player.play();
   }
   t0=performance.now(); mode=m;
 }
@@ -188,7 +191,7 @@ function saveTaps(){
   $('lyrics').value=raw.map((s,i)=>{
     const v=lines[i].t; if(v==null) return s;
     const c=Math.round(v*100), mm=String(Math.floor(c/6000)).padStart(2,'0');
-    return `[${mm}:${((c%6000)/100).toFixed(2).padStart(5,'0')}] ${s}`;
+    return `[${mm}:${((c%6000)/100).toFixed(2).padStart(5,'0')}] ${s.replace(/^\[\d+:\d+(\.\d+)?\]\s*/,'')}`;
   }).join('\n');
 }
 const nextHint=()=>say(`Ketuk saat mulai dinyanyikan (${tapIndex+1}/${lines.length}): ${$('lyrics').value.split('\n').map(s=>s.trim()).filter(Boolean)[tapIndex]}`);
@@ -196,7 +199,7 @@ function finish(){
   const was=mode; mode='idle'; player.pause(); busy(false); $('tap').hidden=true;
   if(was=='sync'){
     saveTaps(); const n=tapIndex, total=lines.length; build();
-    say(n<total?`Tersimpan ${n} dari ${total} baris. Sisanya dikira-kira.`:'Sinkron selesai. Coba Pratinjau, lalu Rekam video.');
+    say(n<total?`Tersimpan sampai baris ${n} dari ${total}.`:'Sinkron selesai. Coba Pratinjau, lalu Rekam video.');
   }
   else if(was=='rec'&&recorder.state!='inactive') recorder.stop();
   else say('');
@@ -231,6 +234,13 @@ function tap(){
   if(tapIndex<lines.length) nextHint(); else finish();
 }
 $('tap').onclick=tap;
+$('fix').onclick=async()=>{
+  if(!hasAudio) return say('Pilih file lagunya dulu.');
+  const box=$('lyrics'), k=box.value.slice(0,box.selectionStart).split('\n').slice(0,-1).filter(v=>v.trim()).length;
+  build(); if(!lines[k]) return say('Klik dulu di baris lirik yang mau diperbaiki.');
+  const prev=k?times()[k-1]:0;
+  tapIndex=k; await start('sync',Math.max(prev-3,0)); $('tap').hidden=false; nextHint();
+};
 document.addEventListener('keydown',e=>{if(e.code=='Space'&&mode=='sync'){e.preventDefault(); if(!e.repeat)tap();}});
 // mencocokkan huruf lirik dengan huruf hasil pengenalan suara
 const clean=s=>s.toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
@@ -259,7 +269,7 @@ function align(texts,words){
   }
   return texts.map((_,l)=>{
     const idx=[...line.keys()].filter(k=>line[k]==l), ok=idx.filter(k=>hit[k]!=null);
-    if(!idx.length||ok.length/idx.length<.45) return null;
+    if(!idx.length||ok.length/idx.length<.35) return null;
     // awal baris: dua huruf berurutan yang cocok dan berdekatan waktunya
     const first=ok.find(k=>hit[k+1]!=null&&line[k+1]==l&&hit[k+1]-hit[k]<1)??ok[0];
     return hit[first];
@@ -291,7 +301,7 @@ $('auto').onclick=async()=>{
     const at=align(texts,out.chunks||[]);
     build(); at.forEach((v,i)=>lines[i].t=v); saveTaps(); build();
     const found=at.filter(v=>v!=null).length;
-    say(found?`${found} dari ${texts.length} baris cocok. Sisanya dikira-kira. Cek lewat Pratinjau.`:'Tidak ada baris yang dikenali. Pakai sinkron manual.');
+    say(found?`${found} dari ${texts.length} baris cocok. Baris tanpa waktu bisa dibetulkan: klik barisnya, lalu Perbaiki dari baris kursor.`:'Tidak ada baris yang dikenali. Pakai sinkron manual.');
   }catch(e){ say('Sinkron otomatis gagal: '+e.message+'. Cek internet, atau pakai sinkron manual.'); }
   busy(false);
 };
