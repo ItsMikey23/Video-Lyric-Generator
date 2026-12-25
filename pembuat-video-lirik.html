@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pembuat video lirik kode</title>
+<style>
+:root{--bg:#14112b;--panel:#1d1a3a;--line:#37325f;--fg:#ecebff;--mut:#a4a0cc;--acc:#63d8ee}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif;padding:20px 16px}
+main{max-width:920px;margin:auto;display:flex;flex-wrap:wrap;gap:24px;align-items:flex-start}
+section{flex:1 1 320px;min-width:0;display:flex;flex-direction:column;gap:12px}
+h1{font-size:22px;margin:0}
+label{display:flex;flex-direction:column;gap:4px;color:var(--mut)}
+input,textarea,button,select{font:inherit;color:var(--fg);background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:9px 12px}
+textarea{min-height:210px;font:13px/1.6 ui-monospace,Consolas,monospace;resize:vertical}
+button{cursor:pointer}
+button.pri{background:var(--acc);border-color:var(--acc);color:#10202a;font-weight:600}
+button:disabled{opacity:.45;cursor:default}
+.row{display:flex;flex-wrap:wrap;gap:8px}
+canvas{width:min(100%,340px);aspect-ratio:9/16;border-radius:14px;margin:auto;background:#161233}
+#status{color:var(--acc);min-height:1.5em;margin:0}
+small{color:var(--mut)}
+</style>
+</head>
+<body>
+<main>
+<section>
+  <h1>Pembuat video lirik kode</h1>
+  <label>1. Lagu (MP3, WAV, M4A)<input type="file" id="audio" accept="audio/*"></label>
+  <label>Nama file di tab editor<input id="name" value="lagu_kita.js"></label>
+  <label>2. Lirik, satu baris per kalimat
+    <textarea id="lyrics">aku menunggu kamu di ujung senja
+lampu kota mulai menyala
+namamu masih tersimpan rapi
+pulanglah kalau sudah lelah</textarea></label>
+  <small>Contoh di atas hanya teks percobaan. Baris diubah otomatis jadi gaya kode. Kalau baris sudah berisi ( ) { } = atau ;, ditampilkan apa adanya. Format LRC seperti [00:12.50] juga bisa.</small>
+  <label>Geser waktu: <span id="ov">0.0 detik</span> (ke kanan = teks muncul lebih cepat)<input type="range" id="offset" min="-2" max="2" step="0.1" value="0"></label>
+  <div class="row">
+    <select id="lang" aria-label="Bahasa lagu"><option value="indonesian">Lagu Indonesia</option><option value="english">Lagu Inggris</option></select>
+    <select id="model" aria-label="Ketelitian"><option value="onnx-community/whisper-base_timestamped">Cepat</option><option value="onnx-community/whisper-small_timestamped">Lebih teliti (lambat)</option></select>
+    <button id="auto" class="pri">Sinkron otomatis</button>
+  </div>
+  <div class="row">
+    <button id="sync">3. Sinkronkan</button>
+    <button id="play">Pratinjau</button>
+    <button id="rec" class="pri">4. Rekam video</button>
+    <button id="stop" disabled>Berhenti</button>
+  </div>
+  <button id="tap" hidden class="pri">Ketuk saat baris berikutnya dinyanyikan (spasi)</button>
+  <p id="status" role="status"></p>
+</section>
+<section><canvas id="cv" width="1080" height="1920"></canvas></section>
+</main>
+<script>
+const $=id=>document.getElementById(id), cv=$('cv'), x=cv.getContext('2d');
+const player=new Audio();
+const FS=58, FONT=`600 ${FS}px "JetBrains Mono",Consolas,ui-monospace,monospace`;
+const C={kw:'#ff7ab8',fn:'#63d8ee',id:'#c9b6ff',str:'#9fe3a6',txt:'#f1f0ff',num:'#ffcf7a'};
+let lines=[], mode='idle', t0=0, hasAudio=false, actx, dest, recorder, chunks=[], tapIndex=0, camX=0, camY=0;
+
+function toCode(s,i){
+  if(/[(){}=;]/.test(s)) return s;
+  const w=s.replace(/[^\p{L}\p{N}\s'-]/gu,'').trim().split(/\s+/).map(v=>v.replace(/['-]/g,'_'));
+  if(w.length<2) return `await ${w[0]}();`;
+  const [a,b,...r]=w, rest=r.join('_');
+  return [
+    `${a}.${b}(${rest});`,
+    `const ${a} = ${b}(${r.join(', ')});`,
+    `if (${a}.${b}) { ${rest||'tunggu'}(); }`,
+    `return ${a}.${b}("${r.join(' ')}");`
+  ][i%4];
+}
+function tokens(code){
+  const re=/("[^"]*"?|\/\/.*|\b(?:const|let|if|else|return|await|while|for|import|from|export|function|new)\b|\d+|[\p{L}_][\p{L}\p{N}_]*|\s+|.)/gu;
+  return (code.match(re)||[]).map((s,i,all)=>{
+    let c=C.txt;
+    if(s[0]=='"') c=C.str;
+    else if(s.startsWith('//')) c='#7d78a8';
+    else if(/^(const|let|if|else|return|await|while|for|import|from|export|function|new)$/.test(s)) c=C.kw;
+    else if(/^\d/.test(s)) c=C.num;
+    else if(/^[\p{L}_]/u.test(s)) c=all[i+1]=='('?C.fn:C.id;
+    return {s,c};
+  });
+}
+function sprite(code,blur){
+  const o=document.createElement('canvas'), g=o.getContext('2d');
+  g.font=FONT; o.width=Math.ceil(g.measureText(code).width)+80; o.height=FS*2;
+  g.font=FONT; g.textBaseline='middle'; if(blur) g.filter=`blur(${blur}px)`;
+  let px=40; for(const t of tokens(code)){g.fillStyle=t.c; g.fillText(t.s,px,FS); px+=g.measureText(t.s).width;}
+  return o;
+}
+function build(){
+  const raw=$('lyrics').value.split('\n').map(s=>s.trim()).filter(Boolean);
+  lines=raw.map((s,i)=>{
+    const m=s.match(/^\[(\d+):(\d+(?:\.\d+)?)\]\s*(.*)$/);
+    const text=m?m[3]:s, code=toCode(text||'...',i);
+    return {t:m?+m[1]*60+ +m[2]:null, code, sharp:sprite(code,0), soft:sprite(code,3), far:sprite(code,8)};
+  });
+}
+const duration=()=>hasAudio&&isFinite(player.duration)?player.duration:lines.length*3+2;
+function times(){
+  const at=lines.map(l=>l.t);
+  for(let i=0;i<at.length;i++){
+    if(at[i]!=null) continue;
+    let j=i; while(j<at.length&&at[j]==null) j++;
+    const from=i?at[i-1]:.5, to=j<at.length?at[j]:Math.max(duration()-1,from);
+    const step=(to-from)/(j-i+(i?1:0));
+    for(let k=i;k<j;k++) at[k]=from+step*(k-i+(i?1:0));
+  }
+  return at;
+}
+const offset=()=>+$('offset').value;
+const now=()=>mode=='idle'?0:hasAudio?player.currentTime:(performance.now()-t0)/1000;
+
+function draw(){
+  const g=x.createRadialGradient(540,1250,50,540,1100,1300);
+  g.addColorStop(0,'#3a2c78'); g.addColorStop(1,'#121029');
+  x.fillStyle=g; x.fillRect(0,0,1080,1920);
+  if(lines.length){
+    const at=times(), t=mode=='idle'?1e9:now();
+    let cur=0; at.forEach((v,i)=>{if(v-offset()<=t)cur=i});
+    if(mode=='idle') cur=Math.min(lines.length-1,3);
+    if(mode=='sync') cur=tapIndex-1;
+    const l=lines[cur]||{code:'',none:true}, span=Math.max((at[cur+1]??duration())-at[cur],.5);
+    const p=(mode=='idle'||mode=='sync')?1:Math.min(Math.max((t-at[cur]+offset())/Math.min(span*.6,1.4),0),1);
+    const n=Math.floor(p*l.code.length);
+    x.font=FONT;
+    const w=x.measureText(l.code.slice(0,n)).width;
+    camX+=(Math.max(w-740,0)-camX)*.12;
+    camY+=(cur*135-camY)*.12;
+    x.save();
+    x.translate(540,760); x.rotate(-.19); x.translate(-500,0);
+    x.fillStyle='rgba(20,17,48,.82)'; x.fillRect(-400,-720,1900,1180);
+    x.fillStyle='#242047'; x.fillRect(-400,-720,1900,90);
+    x.fillStyle=C.txt; x.font='500 36px ui-monospace,monospace'; x.textBaseline='middle';
+    x.fillText($('name').value,60,-675);
+    x.beginPath(); x.rect(-400,-630,1900,1090); x.clip();
+    lines.forEach((ln,i)=>{
+      if(i>cur) return;
+      const y=i*135-camY, d=cur-i;
+      if(y<-700) return;
+      if(d==0){
+        x.fillStyle='rgba(140,120,255,.16)'; x.fillRect(-400,y-62,1900,124);
+        const cut=40+w;
+        if(cut>0) x.drawImage(ln.sharp,0,0,cut,FS*2,20-camX,y-FS,cut,FS*2);
+      } else {
+        x.globalAlpha=Math.max(1-d*.18,.2);
+        x.drawImage(d==1?ln.sharp:d==2?ln.soft:ln.far,20-camX,y-FS);
+        x.globalAlpha=1;
+      }
+    });
+    if(!l.none) face(60+w-camX+48,cur*135-camY-8+Math.sin(performance.now()/160)*4);
+    x.restore();
+  }
+  if(mode=='play'||mode=='rec'){
+    const end=hasAudio?player.ended:now()>duration();
+    if(end) finish();
+  }
+  requestAnimationFrame(draw);
+}
+function face(cx,cy){
+  x.fillStyle='#1b1838'; x.strokeStyle='#ffd9c2'; x.lineWidth=5;
+  x.beginPath(); x.roundRect(cx-44,cy-38,88,76,20); x.fill(); x.stroke();
+  x.beginPath();
+  for(const s of [-1,1]){x.moveTo(cx+s*30,cy-6); x.quadraticCurveTo(cx+s*19,cy-20,cx+s*8,cy-6);}
+  x.moveTo(cx-10,cy+10); x.quadraticCurveTo(cx,cy+22,cx+10,cy+10); x.stroke();
+}
+const say=m=>$('status').textContent=m;
+function busy(on){
+  for(const id of ['audio','lyrics','sync','play','rec','auto','offset','lang','model']) $(id).disabled=on;
+  $('stop').disabled=!on;
+}
+async function start(m){
+  build(); if(!lines.length) return say('Isi liriknya dulu.');
+  camX=camY=0; busy(true);
+  if(hasAudio){
+    if(!actx){
+      actx=new AudioContext(); dest=actx.createMediaStreamDestination();
+      const src=actx.createMediaElementSource(player); src.connect(actx.destination); src.connect(dest);
+    }
+    await actx.resume(); player.currentTime=0; await player.play();
+  }
+  t0=performance.now(); mode=m;
+}
+function saveTaps(){
+  const raw=$('lyrics').value.split('\n').map(s=>s.trim()).filter(Boolean);
+  $('lyrics').value=raw.map((s,i)=>{
+    const v=lines[i].t; if(v==null) return s;
+    const c=Math.round(v*100), mm=String(Math.floor(c/6000)).padStart(2,'0');
+    return `[${mm}:${((c%6000)/100).toFixed(2).padStart(5,'0')}] ${s}`;
+  }).join('\n');
+}
+const nextHint=()=>say(`Ketuk saat mulai dinyanyikan (${tapIndex+1}/${lines.length}): ${$('lyrics').value.split('\n').map(s=>s.trim()).filter(Boolean)[tapIndex]}`);
+function finish(){
+  const was=mode; mode='idle'; player.pause(); busy(false); $('tap').hidden=true;
+  if(was=='sync'){
+    saveTaps(); const n=tapIndex, total=lines.length; build();
+    say(n<total?`Tersimpan ${n} dari ${total} baris. Sisanya dikira-kira.`:'Sinkron selesai. Coba Pratinjau, lalu Rekam video.');
+  }
+  else if(was=='rec'&&recorder.state!='inactive') recorder.stop();
+  else say('');
+}
+$('audio').onchange=e=>{const f=e.target.files[0]; hasAudio=!!f; if(f){player.src=URL.createObjectURL(f); say('Lagu dimuat: '+f.name);}};
+$('lyrics').oninput=$('name').oninput=()=>{if(mode=='idle')build()};
+$('play').onclick=()=>{start('play'); say('Memutar pratinjau…')};
+$('stop').onclick=finish;
+$('rec').onclick=async()=>{
+  if(!window.MediaRecorder) return say('Browser ini tidak bisa merekam. Pakai Chrome di laptop atau Android.');
+  await start('rec'); if(mode!='rec') return;
+  const stream=cv.captureStream(30);
+  if(hasAudio) stream.addTrack(dest.stream.getAudioTracks()[0].clone());
+  const type=['video/mp4;codecs=avc1.42E028,mp4a.40.2','video/mp4','video/webm;codecs=vp9,opus','video/webm'].find(t=>MediaRecorder.isTypeSupported(t));
+  chunks=[]; recorder=new MediaRecorder(stream,{mimeType:type,videoBitsPerSecond:8e6});
+  recorder.ondataavailable=e=>chunks.push(e.data);
+  recorder.onstop=()=>{
+    const ext=type.includes('mp4')?'mp4':'webm', a=document.createElement('a');
+    a.href=URL.createObjectURL(new Blob(chunks,{type})); a.download='video-lirik.'+ext; a.click();
+    say('Selesai. video-lirik.'+ext+' tersimpan di folder unduhan.');
+  };
+  recorder.start(); say('Merekam. Biarkan tab ini tetap terbuka sampai lagu selesai.');
+};
+$('sync').onclick=async()=>{
+  if(!hasAudio) return say('Pilih file lagunya dulu untuk sinkronisasi.');
+  $('lyrics').value=$('lyrics').value.replace(/^\[\d+:\d+(\.\d+)?\]\s*/gm,'');
+  tapIndex=0; await start('sync'); $('tap').hidden=false; nextHint();
+};
+function tap(){
+  if(mode!='sync') return;
+  lines[tapIndex].t=player.currentTime; tapIndex++;
+  if(tapIndex<lines.length) nextHint(); else finish();
+}
+$('tap').onclick=tap;
+document.addEventListener('keydown',e=>{if(e.code=='Space'&&mode=='sync'){e.preventDefault(); if(!e.repeat)tap();}});
+// mencocokkan huruf lirik dengan huruf hasil pengenalan suara
+const clean=s=>s.toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
+function align(texts,words){
+  let a='', b=''; const line=[], time=[];
+  texts.forEach((t,i)=>{for(const c of clean(t)){a+=c; line.push(i);}});
+  for(const w of words){
+    const c=clean(w.text), [s0,e0]=w.timestamp, e=e0??s0+.4;
+    for(let k=0;k<c.length;k++){b+=c[k]; time.push(s0+(e-s0)*k/c.length);}
+  }
+  const n=a.length, m=b.length, W=m+1, score=new Int32Array((n+1)*W), dir=new Uint8Array((n+1)*W);
+  for(let i=1;i<=n;i++){score[i*W]=-i; dir[i*W]=2;}
+  for(let i=1;i<=n;i++) for(let j=1;j<=m;j++){
+    const k=i*W+j;
+    let best=score[k-W-1]+(a[i-1]==b[j-1]?3:-2), d=1;
+    if(score[k-W]-1>best){best=score[k-W]-1; d=2;}
+    if(score[k-1]-1>best){best=score[k-1]-1; d=3;}
+    score[k]=best; dir[k]=d;
+  }
+  let i=n, j=0; for(let q=1;q<=m;q++) if(score[n*W+q]>score[n*W+j]) j=q;
+  const hit=Array(n).fill(null);
+  while(i>0&&j>0){
+    const d=dir[i*W+j];
+    if(d==1){if(a[i-1]==b[j-1]) hit[i-1]=time[j-1]; i--; j--;}
+    else if(d==2) i--; else j--;
+  }
+  return texts.map((_,l)=>{
+    const idx=[...line.keys()].filter(k=>line[k]==l), ok=idx.filter(k=>hit[k]!=null);
+    if(!idx.length||ok.length/idx.length<.45) return null;
+    // awal baris: dua huruf berurutan yang cocok dan berdekatan waktunya
+    const first=ok.find(k=>hit[k+1]!=null&&line[k+1]==l&&hit[k+1]-hit[k]<1)??ok[0];
+    return hit[first];
+  });
+}
+let asr, asrName;
+$('auto').onclick=async()=>{
+  if(!hasAudio) return say('Pilih file lagunya dulu.');
+  $('lyrics').value=$('lyrics').value.replace(/^\[\d+:\d+(\.\d+)?\]\s*/gm,'');
+  const texts=$('lyrics').value.split('\n').map(s=>s.trim()).filter(Boolean);
+  if(!texts.length) return say('Isi liriknya dulu.');
+  busy(true); $('stop').disabled=true;
+  try{
+    const name=$('model').value;
+    if(asrName!=name){
+      say('Mengunduh model AI. Pertama kali bisa beberapa menit…');
+      const {pipeline}=await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.2');
+      asr=await pipeline('automatic-speech-recognition',name,{dtype:'q8',progress_callback:e=>{
+        if(e.status=='progress') say(`Mengunduh model: ${e.file} ${Math.round(e.progress)}%`);}});
+      asrName=name;
+    }
+    say('Mendengarkan lagu. Halaman bisa terasa berat, tunggu saja…');
+    await new Promise(r=>setTimeout(r,100));
+    const ctx=new AudioContext({sampleRate:16000});
+    const buf=await ctx.decodeAudioData(await $('audio').files[0].arrayBuffer()); ctx.close();
+    const pcm=new Float32Array(buf.length);
+    for(let c=0;c<buf.numberOfChannels;c++){const d=buf.getChannelData(c); for(let i=0;i<d.length;i++) pcm[i]+=d[i]/buf.numberOfChannels;}
+    const out=await asr(pcm,{language:$('lang').value,task:'transcribe',return_timestamps:'word',chunk_length_s:30,stride_length_s:5});
+    const at=align(texts,out.chunks||[]);
+    build(); at.forEach((v,i)=>lines[i].t=v); saveTaps(); build();
+    const found=at.filter(v=>v!=null).length;
+    say(found?`${found} dari ${texts.length} baris cocok. Sisanya dikira-kira. Cek lewat Pratinjau.`:'Tidak ada baris yang dikenali. Pakai sinkron manual.');
+  }catch(e){ say('Sinkron otomatis gagal: '+e.message+'. Cek internet, atau pakai sinkron manual.'); }
+  busy(false);
+};
+$('offset').oninput=()=>$('ov').textContent=(+$('offset').value).toFixed(1)+' detik';
+build(); draw();
+</script>
+</body>
+</html>
